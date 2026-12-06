@@ -20,5 +20,16 @@ WRITE_UUID = "0000ffe1-0000-1000-8000-00805f9b34fb"
 NOTIFY_UUID = "0000ffe2-0000-1000-8000-00805f9b34fb"
 
 # System Font Paths
-DEFAULT_FONT_PATH = "/usr/share/fonts/noto-cjk/NotoSansCJK-Bold.ttc"
-FALLBACK_FONT_PATH = "/home/minamo/.local/share/fonts/BizinGothicDiscordNF-Regular.ttf"
+DEFAULT_FONT_PATH = os.getenv(
+    "DEFAULT_FONT_PATH",
+    "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
+)
+BOLD_FONT_PATH = os.getenv(
+    "BOLD_FONT_PATH",
+    "/usr/share/fonts/noto-cjk/NotoSansCJK-Bold.ttc",
+)
+FALLBACK_FONT_PATH = os.getenv("FALLBACK_FONT_PATH", "")
+
+# Upload / Image Limits
+MAX_UPLOAD_BYTES = int(os.getenv("MAX_UPLOAD_BYTES", str(10 * 1024 * 1024)))
+MAX_IMAGE_HEIGHT = int(os.getenv("MAX_IMAGE_HEIGHT", "20000"))

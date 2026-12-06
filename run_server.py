@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Run script for ZiriZiriDTP Web Server."""
 
+import os
 import socket
 import uvicorn
 
@@ -19,10 +20,11 @@ def get_local_ip():
 
 if __name__ == "__main__":
     ip = get_local_ip()
-    port = 8080
+    port = int(os.getenv("ZIRIZIRI_PORT", "8080"))
+    reload = os.getenv("ZIRIZIRI_RELOAD", "").lower() in ("1", "true", "yes")
     print("=" * 60)
     print("  🚀 ZiriZiriDTP Web Server Starting!")
     print(f"  📱 Access from smartphone: http://{ip}:{port}")
     print(f"  💻 Access from PC:         http://localhost:{port}")
     print("=" * 60)
-    uvicorn.run("ziriziri.server:app", host="0.0.0.0", port=port, reload=True)
+    uvicorn.run("ziriziri.server:app", host="0.0.0.0", port=port, reload=reload)

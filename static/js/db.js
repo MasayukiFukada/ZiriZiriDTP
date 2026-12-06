@@ -205,14 +205,67 @@ async function exportBackupFile() {
   URL.revokeObjectURL(url);
 }
 
+const ALLOWED_BACKUP_KEYS = new Set([
+  "ziriziri_todos",
+  "ziriziri_todo_title",
+  "ziriziri_route_items",
+  "ziriziri_route_title",
+  "ziriziri_route_mode",
+  "ziriziri_memo_text",
+  "ziriziri_memo_size",
+  "ziriziri_memo_align",
+  "ziriziri_memo_bold",
+  "ziriziri_wifi_title",
+  "ziriziri_wifi_ssid",
+  "ziriziri_wifi_password",
+  "ziriziri_wifi_security",
+  "ziriziri_wifi_hidden",
+  "ziriziri_wifi_note",
+  "ziriziri_opt_show_date",
+  "ziriziri_opt_date_pos",
+  "ziriziri_opt_cut_line",
+  "ziriziri_opt_density",
+  "ziriziri_opt_feed",
+  "ziriziri_active_tab",
+]);
+
 /**
  * Import data from a JSON object and write into IndexedDB.
  */
 async function importBackupData(dataObj) {
-  if (!dataObj || typeof dataObj !== "object") {
+  if (!dataObj || typeof dataObj !== "object" || Array.isArray(dataObj)) {
     throw new Error("Invalid backup data format");
   }
+
+  const sanitizedEntries = [];
   for (const [key, value] of Object.entries(dataObj)) {
+    if (!ALLOWED_BACKUP_KEYS.has(key)) {
+      continue;
+    }
+    if (key === "ziriziri_todos" || key === "ziriziri_route_items") {
+      if (!Array.isArray(value)) {
+        throw new Error(`Invalid list format for ${key}`);
+      }
+      for (const item of value) {
+        if (!item || typeof item !== "object" || Array.isArray(item)) {
+          throw new Error(`Invalid item object in ${key}`);
+        }
+        if (key === "ziriziri_todos" && typeof item.text !== "string") {
+          throw new Error("Invalid todo item text");
+        }
+        if (key === "ziriziri_route_items" && typeof item.name !== "string") {
+          throw new Error("Invalid route item name");
+        }
+      }
+    }
+    sanitizedEntries.push([key, value]);
+  }
+
+  if (sanitizedEntries.length === 0) {
+    throw new Error("有効な設定データが見つかりませんでした");
+  }
+
+  for (const [key, value] of sanitizedEntries) {
     await dbSet(key, value);
   }
   await dbSet("_migrated_from_ls", true);

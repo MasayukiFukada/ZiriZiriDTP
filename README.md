@@ -13,7 +13,7 @@
 - **写真・画像印刷**: Floyd-Steinberg（誤差拡散）ディザリングによる滑らかな網点階調表現、コントラスト調整
 - **診断テストチャート**: フォントサイズラダー、0%〜100%濃度グラデーション、ピクセル解像度ルーラー
 - **リアルタイム・感熱紙プレビュー**: 編集内容がそのままモノクロ感熱紙イメージで即座に反映
-- **入力内容の自動保存 (LocalStorage)**: 入力したTODO、メモ、ルート設定をブラウザ内に自動保持。安心の元に戻す（アンドゥ）付き一括クリアボタン
+- **入力内容の自動保存 (IndexedDB)**: 入力したTODO、メモ、ルート、Wi-Fi設定をブラウザ内の IndexedDB に自動保持（JSON バックアップ／復元機能付き）。安心の元に戻す（アンドゥ）付きクリアボタン
 - **プリンタ状態表示**: バッテリー残量（%）のグラフィカル表示、タップでの手動ステータス更新
 - **印刷日時設定**: ヘッダーまたはフッターへの印字、ON/OFF切り替え
 - **キリトリ線**: ハサミでまっすぐカットできる `✂ ----- キリトリ ----- ✂` の印字＆ON/OFF
@@ -60,7 +60,7 @@
 ### 開発ホストマシン
 - **OS**: Arch Linux (Kernel 7.2.x, x86_64)
 - **Bluetoothスタック**: BlueZ 5.x / 内蔵 Bluetooth 5.x コントローラー
-- **日本語フォント**: Noto Sans CJK JP (`/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc`)
+- **日本語フォント**: Noto Sans CJK JP Regular / Bold (`/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc`, `NotoSansCJK-Bold.ttc`)
 
 ---
 
@@ -96,6 +96,8 @@ cd ZiriZiriDTP
 ```python
 # ziriziri/config.py
 PRINTER_MAC = os.getenv("PRINTER_MAC", "AA:BB:CC:DE:04:EF")
+DEFAULT_FONT_PATH = os.getenv("DEFAULT_FONT_PATH", "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc")
+BOLD_FONT_PATH = os.getenv("BOLD_FONT_PATH", "/usr/share/fonts/noto-cjk/NotoSansCJK-Bold.ttc")
 ```
 
 ※ 周囲のプリンタをスキャンしてアドレスを調べる場合:
@@ -137,7 +139,7 @@ pip install -r requirements.txt
 - **ホストPC自身から**:
   `http://localhost:8080` にアクセスします。
 
-※ ポート番号を変更したい場合は、`run_server.py` 内の `port=8080` を書き換えてください。
+※ ポート番号や開発用オートリロードを変更したい場合は、環境変数 `ZIRIZIRI_PORT`（デフォルト `8080`）や `ZIRIZIRI_RELOAD=1` を指定してください。
 
 ---
 
@@ -152,6 +154,8 @@ FastAPI による REST API を提供しており、ブラウザUI以外のスク
 | `POST` | `/api/print/todo` | TODO / 買い物メモの印刷実行（QRコード添付対応） |
 | `POST` | `/api/preview/route` | ドライブルート / 旅程しおりのリアルタイムプレビュー画像生成 |
 | `POST` | `/api/print/route` | ドライブルート / 旅程しおりの印刷実行（Google Maps QR連動） |
+| `POST` | `/api/preview/wifi` | Wi-Fi接続カードのリアルタイムプレビュー画像生成 |
+| `POST` | `/api/print/wifi` | Wi-Fi接続カードの印刷実行 |
 | `POST` | `/api/preview/text` | フリーテキストメモのプレビュー画像生成 |
 | `POST` | `/api/print/text` | フリーテキストメモの印刷実行 |
 | `POST` | `/api/preview/image` | 写真・画像のディザリングプレビュー画像生成 |
@@ -176,7 +180,10 @@ ZiriZiriDTP/
 ├── static/                # フロントエンド静的ファイル
 │   ├── index.html         # モバイル特化型 SPA HTML
 │   ├── css/style.css      # スタイリング (レシート風UI、ダークテーマ)
-│   └── js/app.js          # クライアント側ロジック & API通信
+│   └── js/
+│       ├── db.js          # IndexedDB 永続化・JSONバックアップ/復元
+│       └── app.js         # クライアント側ロジック & API通信
+├── tests/                 # ユニットテストスイート
 ├── run_server.py          # サーバー起動エントリーポイント
 ├── requirements.txt       # Python依存パッケージ一覧
 ├── PLAN.md                # 開発記録・プロトコル解析ログ

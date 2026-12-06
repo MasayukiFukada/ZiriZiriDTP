@@ -1,6 +1,7 @@
 """Image and receipt rendering engine for thermal printing."""
 
 import base64
+import threading
 import urllib.parse
 from io import BytesIO
 from itertools import islice
@@ -10,7 +11,26 @@ from datetime import datetime
 import qrcode
 from PIL import Image, ImageDraw, ImageFont, ImageOps
 
-from ziriziri.config import PRINTER_WIDTH, DEFAULT_FONT_PATH, FALLBACK_FONT_PATH
+from ziriziri.config import (
+    PRINTER_WIDTH,
+    DEFAULT_FONT_PATH,
+    BOLD_FONT_PATH,
+    FALLBACK_FONT_PATH,
+    MAX_IMAGE_HEIGHT,
+)
+
+_font_thread_local = threading.local()
+
+
+def _strip_unsupported_emoji(text: str) -> str:
+    """Remove supplementary-plane emojis and joiners unsupported by Noto Sans CJK."""
+    chars = []
+    for ch in text:
+        cp = ord(ch)
+        if cp >= 0x1F000 or cp in (0xFE0F, 0x200D):
+            continue
+        chars.append(ch)
+    return " ".join("".join(chars).split())
 
 
 def make_todo_qr(
@@ -75,13 +95,33 @@ def wrap_text(text: str, font: ImageFont.ImageFont, max_width: int) -> List[str]
 
 
 def get_font(size: int, bold: bool = False) -> ImageFont.ImageFont:
-    """Load system Japanese font with fallback."""
-    for path in [DEFAULT_FONT_PATH, FALLBACK_FONT_PATH]:
+    """Load system Japanese font with per-thread cache and fallback."""
+    cache = getattr(_font_thread_local, "font_cache", None)
+    if cache is None:
+        cache = {}
+        _font_thread_local.font_cache = cache
+
+    key = (size, bold)
+    if key in cache:
+        return cache[key]
+
+    candidates = (
+        [BOLD_FONT_PATH, DEFAULT_FONT_PATH, FALLBACK_FONT_PATH]
+        if bold
+        else [DEFAULT_FONT_PATH, BOLD_FONT_PATH, FALLBACK_FONT_PATH]
+    )
+    for path in candidates:
+        if not path:
+            continue
         try:
-            return ImageFont.truetype(path, size)
+            font = ImageFont.truetype(path, size)
+            cache[key] = font
+            return font
         except Exception:
             continue
-    return ImageFont.load_default()
+    font = ImageFont.load_default()
+    cache[key] = font
+    return font
 
 
 def pil_to_chunks(img_1bit: Image.Image) -> List[bytes]:
@@ -370,12 +410,12 @@ def render_route_sheet(
     now_str = datetime.now().strftime("%Y-%m-%d %H:%M")
 
     mode_labels = {
-        "driving": "車 / DRIVING 🚗",
-        "bicycling": "自転車 / BIKING 🚲",
-        "walking": "徒歩 / WALKING 🚶",
-        "transit": "交通機関 / TRANSIT 🚃",
+        "driving": "車 / DRIVING",
+        "bicycling": "自転車 / BIKING",
+        "walking": "徒歩 / WALKING",
+        "transit": "交通機関 / TRANSIT",
     }
-    mode_str = mode_labels.get(travel_mode, travel_mode.upper())
+    mode_str = _strip_unsupported_emoji(mode_labels.get(travel_mode, travel_mode.upper()))
 
     # Pre-process items
     rendered_items = []
@@ -409,7 +449,8 @@ def render_route_sheet(
 
         # Space for connecting connector line or inline cut separator
         has_next = (idx < len(items))
-        is_cut_point = (idx % 2 == 0 and has_next)
+        is_pause_point = (idx % 2 == 0 and has_next)
+        is_cut_point = (show_cut_line and is_pause_point)
         if is_cut_point:
             spacing_h = 36  # Inline scissors cut line separator
         elif has_next:
@@ -427,6 +468,7 @@ def render_route_sheet(
             "step_h": step_h,
             "spacing_h": spacing_h,
             "is_cut_point": is_cut_point,
+            "is_pause_point": is_pause_point,
         })
         total_items_h += step_h + spacing_h
 
@@ -447,7 +489,8 @@ def render_route_sheet(
     draw.rectangle([(0, 7), (w - 1, 9)], fill=0)
 
     # Title & Travel mode
-    draw.text((w // 2, 26), title, font=font_title, fill=0, anchor="mm")
+    clean_title = _strip_unsupported_emoji(title) or "ドライブルート"
+    draw.text((w // 2, 26), clean_title, font=font_title, fill=0, anchor="mm")
     draw.text((w // 2, 48), f"MODE: {mode_str}", font=font_badge, fill=0, anchor="mm")
 
     sep_y = 58
@@ -478,6 +521,7 @@ def render_route_sheet(
             step_h = itm["step_h"]
             spacing_h = itm["spacing_h"]
             is_cut_point = itm["is_cut_point"]
+            is_pause_point = itm["is_pause_point"]
 
             # Step index badge [01]
             badge_text = f"[{idx:02d}]"
@@ -527,6 +571,12 @@ def render_route_sheet(
                 draw.line([(cx, y - 2), (cx, y + spacing_h - 4)], fill=0, width=2)
                 draw.line([(cx - 3, y + spacing_h - 7), (cx, y + spacing_h - 4)], fill=0, width=2)
                 draw.line([(cx + 3, y + spacing_h - 7), (cx, y + spacing_h - 4)], fill=0, width=2)
+                if is_pause_point:
+                    pause_chunks.append({
+                        "chunk": (y + spacing_h) // 2,
+                        "finished_spots": f"{idx - 1:02d}〜{idx:02d}",
+                        "next_spots": f"{idx + 1:02d}〜{min(idx + 2, len(items)):02d}",
+                    })
                 y += spacing_h
 
     # Footer separator
@@ -567,16 +617,23 @@ def render_free_text(
     font_date = get_font(12)
     now_str = datetime.now().strftime("%Y-%m-%d %H:%M")
 
-    lines = text.split("\n")
-    if not lines:
-        lines = [""]
+    pad = 20 if show_border else 10
+    max_text_w = w - pad * 2
+    wrapped_lines: List[str] = []
+    for raw_line in text.split("\n"):
+        if raw_line == "":
+            wrapped_lines.append("")
+        else:
+            wrapped_lines.extend(wrap_text(raw_line, font, max_width=max_text_w))
+    if not wrapped_lines:
+        wrapped_lines = [""]
 
     line_spacing = int(font_size * 0.4)
     line_h = font_size + line_spacing
-    pad = 20 if show_border else 10
-    
-    date_h = 24 if show_datetime else 0
-    total_h = pad * 2 + len(lines) * line_h + date_h + 10
+
+    header_date_h = 30 if (show_datetime and datetime_position == "header") else 0
+    footer_date_h = 28 if (show_datetime and datetime_position == "footer") else 0
+    total_h = pad * 2 + len(wrapped_lines) * line_h + header_date_h + footer_date_h
     if total_h % 2 != 0:
         total_h += 1
 
@@ -595,7 +652,7 @@ def render_free_text(
         draw.line([(pad, y), (w - pad, y)], fill=0, width=1)
         y += 10
 
-    for line in lines:
+    for line in wrapped_lines:
         if align == "center":
             draw.text((w // 2, y), line, font=font, fill=0, anchor="mt")
         elif align == "right":
@@ -626,10 +683,21 @@ def render_image_dither(
 ) -> Image.Image:
     """Resize image to 384px, apply dithering, and optionally add timestamp caption."""
     with Image.open(BytesIO(image_bytes)) as src:
-        gray = src.convert("L")
+        transposed = ImageOps.exif_transpose(src)
+        if transposed.mode in ("RGBA", "LA") or "transparency" in transposed.info:
+            rgba = transposed.convert("RGBA")
+            white_bg = Image.new("RGBA", rgba.size, (255, 255, 255, 255))
+            composited = Image.alpha_composite(white_bg, rgba)
+            gray = composited.convert("L")
+        else:
+            gray = transposed.convert("L")
 
         w_orig, h_orig = gray.size
+        if w_orig <= 0 or h_orig <= 0:
+            raise ValueError("Invalid image dimensions")
         new_h = max(2, int(h_orig * PRINTER_WIDTH / w_orig))
+        if new_h > MAX_IMAGE_HEIGHT:
+            raise ValueError(f"Image height exceeds limit ({new_h} > {MAX_IMAGE_HEIGHT})")
         resized = gray.resize((PRINTER_WIDTH, new_h), Image.Resampling.LANCZOS)
 
         if contrast != 1.0:
@@ -748,11 +816,8 @@ def render_test_chart(
 
     # Continuous smooth gradient bar
     smooth_h = 16
-    smooth_img = Image.new("L", (grad_w, smooth_h), 255)
-    for x in range(grad_w):
-        gray_val = int(255 * (1.0 - x / (grad_w - 1)))
-        for y_pix in range(smooth_h):
-            smooth_img.putpixel((x, y_pix), gray_val)
+    row = bytes(int(255 * (1.0 - x / (grad_w - 1))) for x in range(grad_w))
+    smooth_img = Image.frombytes("L", (grad_w, smooth_h), row * smooth_h)
     smooth_dithered = smooth_img.convert("1", dither=Image.Dither.FLOYDSTEINBERG)
     img.paste(smooth_dithered, (15, y_offset + 228))
     draw.rectangle([(15, y_offset + 228), (15 + grad_w, y_offset + 228 + smooth_h)], outline=0)
@@ -828,8 +893,8 @@ def render_wifi_card(
 ) -> Image.Image:
     """Render an elegant thermal Wi-Fi guest card with connection QR code and manual credentials."""
     w = PRINTER_WIDTH
-    ssid = (ssid or "").strip()
-    password = (password or "").strip()
+    ssid = ssid or ""
+    password = password or ""
     sec = (security_type or "WPA").upper()
     if sec not in ("WPA", "WEP", "NOPASS"):
         sec = "WPA"
@@ -902,7 +967,7 @@ def render_wifi_card(
 
     # Title
     raw_title = (title or "Wi-Fi 接続カード").strip()
-    clean_title = raw_title.replace("📶", "").strip() or "Wi-Fi 接続カード"
+    clean_title = _strip_unsupported_emoji(raw_title) or "Wi-Fi 接続カード"
     title_bbox = draw.textbbox((0, 0), clean_title, font=font_title)
     tw = title_bbox[2] - title_bbox[0]
     total_w = tw + 28

@@ -892,12 +892,22 @@ document.addEventListener("DOMContentLoaded", async () => {
   // ─────────────────────────────────────────────────────────
   // Preview Rendering (Debounced)
   // ─────────────────────────────────────────────────────────
+  let previewAbortController = null;
+  let previewRequestSeq = 0;
+
   function requestPreview() {
     clearTimeout(debounceTimer);
     debounceTimer = setTimeout(updatePreview, 150);
   }
 
   async function updatePreview() {
+    if (previewAbortController) {
+      previewAbortController.abort();
+    }
+    previewAbortController = new AbortController();
+    const { signal } = previewAbortController;
+    const reqSeq = ++previewRequestSeq;
+
     try {
       const showDate = chkShowDate.checked;
       const datePos = selDatePos.value;
@@ -915,8 +925,10 @@ document.addEventListener("DOMContentLoaded", async () => {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify(payload),
+          signal,
         });
         const data = await res.json();
+        if (reqSeq !== previewRequestSeq) return;
         if (data.preview) previewImg.src = data.preview;
 
       } else if (currentTab === "route") {
@@ -932,8 +944,10 @@ document.addEventListener("DOMContentLoaded", async () => {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify(payload),
+          signal,
         });
         const data = await res.json();
+        if (reqSeq !== previewRequestSeq) return;
         if (data.preview) previewImg.src = data.preview;
 
       } else if (currentTab === "wifi") {
@@ -952,8 +966,10 @@ document.addEventListener("DOMContentLoaded", async () => {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify(payload),
+          signal,
         });
         const data = await res.json();
+        if (reqSeq !== previewRequestSeq) return;
         if (data.preview) previewImg.src = data.preview;
 
       } else if (currentTab === "text") {
@@ -970,8 +986,10 @@ document.addEventListener("DOMContentLoaded", async () => {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify(payload),
+          signal,
         });
         const data = await res.json();
+        if (reqSeq !== previewRequestSeq) return;
         if (data.preview) previewImg.src = data.preview;
 
       } else if (currentTab === "image") {
@@ -990,8 +1008,10 @@ document.addEventListener("DOMContentLoaded", async () => {
         const res = await fetch("/api/preview/image", {
           method: "POST",
           body: formData,
+          signal,
         });
         const data = await res.json();
+        if (reqSeq !== previewRequestSeq) return;
         if (data.preview) previewImg.src = data.preview;
 
       } else if (currentTab === "test") {
@@ -1003,11 +1023,14 @@ document.addEventListener("DOMContentLoaded", async () => {
             datetime_position: datePos,
             show_cut_line: showCut,
           }),
+          signal,
         });
         const data = await res.json();
+        if (reqSeq !== previewRequestSeq) return;
         if (data.preview) previewImg.src = data.preview;
       }
     } catch (err) {
+      if (err && err.name === "AbortError") return;
       console.error("Preview error:", err);
     }
   }
@@ -1016,6 +1039,12 @@ document.addEventListener("DOMContentLoaded", async () => {
   // Print Execution
   // ─────────────────────────────────────────────────────────
   btnPrint.addEventListener("click", async () => {
+    if (currentTab === "image" && !selectedImageFile) {
+      alert("画像を選択してください");
+      return;
+    }
+
+    let keepModalForSuccess = false;
     btnPrint.disabled = true;
     printModal.classList.add("active");
     modalText.textContent = "プリンタへ送信中… ジジジ";
@@ -1092,10 +1121,6 @@ document.addEventListener("DOMContentLoaded", async () => {
           }),
         });
       } else if (currentTab === "image") {
-        if (!selectedImageFile) {
-          alert("画像を選択してください");
-          return;
-        }
         const formData = new FormData();
         formData.append("file", selectedImageFile);
         formData.append("dither", imageDither.value);
@@ -1168,6 +1193,7 @@ document.addEventListener("DOMContentLoaded", async () => {
           }
 
           if (isSuccess) {
+            keepModalForSuccess = true;
             modalText.textContent = "✨ 印刷が完了しました！";
             setTimeout(() => {
               printModal.classList.remove("active");
@@ -1175,14 +1201,13 @@ document.addEventListener("DOMContentLoaded", async () => {
             }, 1200);
           } else {
             alert("印刷エラー: " + (errorDetail || "印刷が中断されました"));
-            printModal.classList.remove("active");
-            btnPrint.disabled = false;
           }
         } else {
           const resData = await res.json();
           if (resData.battery !== undefined && resData.battery !== null) {
             updateBatteryUI(resData.battery);
           }
+          keepModalForSuccess = true;
           modalText.textContent = "✨ 印刷が完了しました！";
           setTimeout(() => {
             printModal.classList.remove("active");
@@ -1206,13 +1231,14 @@ document.addEventListener("DOMContentLoaded", async () => {
           }
         }
         alert("印刷エラー: " + errDetail);
-        printModal.classList.remove("active");
-        btnPrint.disabled = false;
       }
     } catch (err) {
       alert("通信エラーが発生しました: " + err.message);
-      printModal.classList.remove("active");
-      btnPrint.disabled = false;
+    } finally {
+      if (!keepModalForSuccess) {
+        printModal.classList.remove("active");
+        btnPrint.disabled = false;
+      }
     }
   });
 
@@ -1230,7 +1256,13 @@ document.addEventListener("DOMContentLoaded", async () => {
       color = "#f59e0b"; // orange
     }
     statusDot.style.background = color;
-    statusText.innerHTML = `SWS-PT1 <b style="color:${color}; margin-left:4px;">${icon} ${bat}%</b>`;
+    statusText.textContent = "";
+    statusText.appendChild(document.createTextNode("SWS-PT1 "));
+    const badge = document.createElement("b");
+    badge.style.color = color;
+    badge.style.marginLeft = "4px";
+    badge.textContent = `${icon} ${bat}%`;
+    statusText.appendChild(badge);
   }
 
   async function checkStatus(isManual = false) {

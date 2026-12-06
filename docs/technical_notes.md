@@ -148,8 +148,9 @@ Funny Print プロトコルの最大の特徴は、**1つのデータパケッ�
 
 | 先頭バイト | パケット長 | 意味 | ホスト側の処理 |
 | :--- | :--- | :--- | :--- |
+| `0x5A 0x02` | 10 bytes+ | **STATUS (デバイス状態)** | `data[2]`: バッテリー残量（%）、`data[3]`: 用紙切れフラグ（`0 !=` でエラー停止）、`data[5]`: 過熱フラグ、`data[8..9]`: FWバージョン。 |
 | `0x5A 0x05` | 4 bytes | **LOST (パケット欠落・バッファ満杯)** | 続く2バイト (`lost_line`) を読み取り、**`lost_line - 1` まで送信インデックスを巻き戻して再送** する。少しウェイト (0.2s) を置く。 |
-| `0x5A 0x08` | 3 bytes | **PAUSE (一時停止要求)** | ヘッド過熱防止やバッファ消費待ち。送信ループを一時停止し、クールダウン (0.8s) する。 |
+| `0x5A 0x08` | 3 bytes | **PAUSE (一時停止要求)** | ヘッド過熱防止やバッファ消費待ち。`PAUSED` 状態へ遷移して送信を停止し、次の通知（`LOST` / `DONE`）まで待機する。 |
 | `0x5A 0x06` | 3 bytes | **FINISHED (印刷完了)** | プリンタが全ラインの物理印字を完了した合図。ジョブを終了処理へ進める。 |
 
 ### フロー制御ステートマシン図
@@ -169,8 +170,9 @@ stateDiagram-v2
         HandleLost --> Rewind: line = lost_line - 1
         Rewind --> CheckQueue: 200ms待機後、再送開始
 
-        CheckQueue --> HandlePause: 5a 08 (PAUSE) 受信
-        HandlePause --> CheckQueue: 800ms待機後、再開
+        CheckQueue --> Paused: 5a 08 (PAUSE) 受信
+        Paused --> Rewind: 5a 05 (LOST) 受信後、クールダウン待機して再開
+        Paused --> Finished: 5a 06 (DONE) 受信
 
         CheckQueue --> Finished: 5a 06 (DONE) 受信
     }
@@ -250,9 +252,9 @@ flowchart TD
 
 | パラメータ | 設定値 | 選定理由 |
 | :--- | :--- | :--- |
-| **`box_size` (1セル幅)** | **3 ドット** (約0.375mm) | 2ドットでは感熱ヘッドの微小なにじみでセルが潰れ、スマートフォンのカメラ認識率が低下します。逆に4ドット以上にするとQR画像サイズが130pxを超え、テキスト表示領域（品名や住所）を圧迫します。**3ドットが可読性と省スペースの黄金比**です。 |
-| **`border` (クワイエットゾーン)** | **1 セル** (3ドット) | 仕様上の静的マージンは4セルですが、白背景のレシート上に印刷する場合は1セル分（周囲3ドットの白枠）でスマートフォンのQRリーダーは十分に認識できます。 |
-| **誤り訂正レベル** | **Level M** (約15%) | レベルL（7%）では感熱紙の擦れや折れで読めなくなるリスクがあり、レベルQ/H（25〜30%）ではセル数が増えてQRコード自体が大型化します。レベルMが最もバランスに優れています。 |
+| **`box_size` (1セル幅)** | **6 → 2 ドットの動的選定** | 指定された最大幅（`max_size`: TODO は 210px、ルートは 200px、Wi-Fi は 220px）に収まる最大の `box_size` を 6 から順に探索し、NEAREST 補間によるモジュール幅の歪みを回避します。 |
+| **`border` (クワイエットゾーン)** | **3 セル**（長大データ時は 2 セルへフォールバック） | 感熱紙上でのカメラ認識安定性を優先して 3 セルを確保し、収まらない場合のみ `border=2` / `ERROR_CORRECT_L` へ段階的に縮小します。 |
+| **誤り訂正レベル** | **Level M** (約15%、フォールバック時は L) | 感熱紙の擦れや折れへの耐性と QR サイズのバランスに優れる Level M を標準としています。 |
 
 ### 2. Google Maps ディープリンク URL の設計
 
@@ -271,12 +273,12 @@ flowchart TD
 
 ## 9. サーマルヘッド特性と印字濃度の選定
 
-### コマンド仕様: `5a 03 [Darkness 1〜7]`
-Funny Print プロトコルでは、印刷セッション開始前（`5a 04` の直前）に `5a 03 [0x01〜0x07]` を送信することで印字濃度を指定します。
+### コマンド仕様: `5a 0c [Darkness 0〜7]`
+Funny Print プロトコルでは、印刷セッション開始前（`5a 04` の直前）に `5a 0c [0x00〜0x07]` を送信することで印字濃度を指定します。
 
 ```python
-# ziriziri/driver.py
-await self.client.write_gatt_char(CHAR_WRITE, bytes([0x5A, 0x03, density]), response=False)
+# ziriziri/protocol.py / ziriziri/driver.py
+await client.write_gatt_char(WRITE_UUID, pkt_density(density), response=False)  # b"\x5a\x0c" + bytes([clamped])
 ```
 
 ### デフォルト濃度を `1` (Light) に最適化した背景

@@ -13,7 +13,7 @@ class TestRouteSheet(unittest.TestCase):
         self.assertIn("https://www.google.com/maps/dir/?api=1", url_nav)
         self.assertIn("travelmode=driving", url_nav)
         self.assertIn("dir_action=navigate", url_nav)
-        self.assertTrue("%E7%86%B1%E6%B5%B7" in url_nav or "destination=" in url_nav)
+        self.assertIn("%E7%86%B1%E6%B5%B7", url_nav)
 
         # Walking navigation
         url_walk = build_gmaps_url("渋谷駅", travel_mode="walking", action="navigate")
@@ -109,6 +109,20 @@ class TestRouteSheet(unittest.TestCase):
         self.assertEqual(len(pause_chunks), 2)
         self.assertEqual(pause_chunks[0]["finished_spots"], "01〜02")
         self.assertEqual(pause_chunks[1]["finished_spots"], "03〜04")
+
+    def test_render_route_sheet_no_cut_line_keeps_pause_chunks_and_draws_pixels(self):
+        """Verify show_cut_line=False omits inline cut lines while preserving cooling pause points."""
+        items = [
+            {"name": f"スポット {i}", "location": f"場所 {i}", "action": "navigate"}
+            for i in range(1, 5)
+        ]
+        img_cut = render_route_sheet(title="旅", items=items, show_cut_line=True)
+        img_nocut = render_route_sheet(title="旅", items=items, show_cut_line=False)
+
+        self.assertGreater(img_cut.height, img_nocut.height)
+        self.assertEqual(len(img_nocut.info.get("pause_chunks", [])), 1)
+        black_pixels = sum(1 for px in img_nocut.get_flattened_data() if px == 0)
+        self.assertGreater(black_pixels, 100)
 
 
 if __name__ == "__main__":

@@ -37,9 +37,11 @@ class PrinterDriver:
         self._lock: Optional[asyncio.Lock] = None
         self._hs_queue: Optional[asyncio.Queue] = None
         self._ctrl_queue: Optional[asyncio.Queue] = None
+        self._status_event: Optional[asyncio.Event] = None
         self.battery: Optional[int] = None
         self.firmware_version: Optional[str] = None
-        self.is_connected = False
+        self.paper_out: bool = False
+        self.overheat: bool = False
 
     @property
     def lock(self) -> asyncio.Lock:
@@ -59,21 +61,36 @@ class PrinterDriver:
             self._ctrl_queue = asyncio.Queue()
         return self._ctrl_queue
 
+    @property
+    def status_event(self) -> asyncio.Event:
+        if self._status_event is None:
+            self._status_event = asyncio.Event()
+        return self._status_event
+
     def _on_notify(self, sender: int, data: bytearray):
+        if len(data) < 2:
+            return
         pt = data[0:2]
         if pt in (b"\x5a\x0a", b"\x5a\x0b"):
             self.hs_queue.put_nowait(bytes(data))
-        elif pt == b"\x5a\x05":
+        elif pt == b"\x5a\x05" and len(data) >= 4:
             ln = int.from_bytes(data[2:4], "big")
             self.ctrl_queue.put_nowait(("lost", ln))
         elif pt == b"\x5a\x06":
             self.ctrl_queue.put_nowait(("done", 0))
         elif pt == b"\x5a\x08":
             self.ctrl_queue.put_nowait(("pause", 0))
-        elif pt == b"\x5a\x02":
+        elif pt == b"\x5a\x02" and len(data) >= 3:
             self.battery = data[2]
+            if len(data) >= 4:
+                self.paper_out = bool(data[3])
+                if self.paper_out:
+                    self.ctrl_queue.put_nowait(("paper_out", 0))
+            if len(data) >= 6:
+                self.overheat = bool(data[5])
             if len(data) >= 10:
                 self.firmware_version = f"{data[8]}.{data[9]:02d}"
+            self.status_event.set()
 
     async def _connect_and_auth(self, client: BleakClient) -> bool:
         """Subscribe notifications and execute 2-phase handshake."""
@@ -99,9 +116,8 @@ class PrinterDriver:
             if len(auth_result) > 2 and auth_result[2] == 0x01:
                 self.log(f"Handshake successful. Battery: {self.battery}%")
                 return True
-            else:
-                self.log(f"Handshake returned non-zero status: {auth_result.hex()}")
-                return True  # Often still functional
+            self.log(f"Handshake failed with status: {auth_result.hex()}")
+            return False
         except asyncio.TimeoutError:
             self.log("Timeout waiting for handshake auth result.")
             return False
@@ -109,7 +125,6 @@ class PrinterDriver:
     async def get_status(self) -> dict:
         """Check printer status (quick connect & read battery)."""
         async with self.lock:
-            # If we recently got battery, return it, or try a quick fetch
             try:
                 device = await BleakScanner.find_device_by_address(self.mac, timeout=4.0)
                 if not device:
@@ -118,19 +133,36 @@ class PrinterDriver:
                         "battery": self.battery,
                         "name": self.name,
                         "mac": self.mac,
-                        "error": "Printer in sleep or out of range"
+                        "paper_out": self.paper_out,
+                        "overheat": self.overheat,
+                        "error": "Printer in sleep or out of range",
                     }
 
+                self.status_event.clear()
                 async with BleakClient(device, timeout=8.0) as client:
                     await client.start_notify(NOTIFY_UUID, self._on_notify)
-                    await client.write_gatt_char(WRITE_UUID, pkt_hardware_info(), response=False)
-                    await asyncio.sleep(1.2)
+                    try:
+                        await asyncio.sleep(0.3)
+                        await client.write_gatt_char(
+                            WRITE_UUID, pkt_hardware_info(), response=False
+                        )
+                        try:
+                            await asyncio.wait_for(self.status_event.wait(), timeout=3.0)
+                        except asyncio.TimeoutError:
+                            pass
+                    finally:
+                        try:
+                            await client.stop_notify(NOTIFY_UUID)
+                        except Exception:
+                            pass
                     return {
                         "connected": True,
                         "mac": self.mac,
                         "name": self.name,
                         "battery": self.battery,
                         "version": self.firmware_version,
+                        "paper_out": self.paper_out,
+                        "overheat": self.overheat,
                     }
             except Exception as e:
                 return {
@@ -138,9 +170,10 @@ class PrinterDriver:
                     "battery": self.battery,
                     "name": self.name,
                     "mac": self.mac,
+                    "paper_out": self.paper_out,
+                    "overheat": self.overheat,
                     "error": str(e),
                 }
-
 
     async def print_chunks(
         self,
@@ -154,6 +187,10 @@ class PrinterDriver:
     ) -> bool:
         """Send raster chunks with FunnyPrint flow control (LOST packet rewind, PAUSE, and FINISHED event)."""
         async with self.lock:
+            if not chunks:
+                self.log("No raster chunks to print.")
+                return False
+
             self.log(f"Starting print job ({len(chunks)} chunks)...")
 
             # Prepare chunks with blank feed lines
@@ -164,12 +201,18 @@ class PrinterDriver:
                     all_chunks.append(blank)
 
             total_lines = len(all_chunks)
+            if total_lines > 65535:
+                self.log(f"Print job too large ({total_lines} chunks > 65535).")
+                return False
+
+            self.paper_out = False
 
             # Discover and connect
             device = await BleakScanner.find_device_by_address(self.mac, timeout=6.0)
             target = device or self.mac
 
             client = BleakClient(target, timeout=12.0)
+            notify_started = False
             try:
                 await client.connect()
                 if not client.is_connected:
@@ -185,9 +228,14 @@ class PrinterDriver:
                 while not self.hs_queue.empty():
                     self.hs_queue.get_nowait()
 
+                notify_started = True
                 auth_ok = await self._connect_and_auth(client)
                 if not auth_ok:
                     self.log("Authentication handshake failed.")
+                    return False
+
+                if self.paper_out:
+                    self.log("Printer error: Out of paper.")
                     return False
 
                 # Set darkness density
@@ -203,29 +251,81 @@ class PrinterDriver:
                 cur_line = 0
                 wait_for_finish_cnt = 0
                 max_wait_time = max(30, total_lines * 0.4)
-                is_finished = False
+                state = "SENDING"
+                pause_count = 0
+                triggered_pauses: set[int] = set()
 
-                while not is_finished:
-                    # Check flow control events from printer
+                while state != "DONE":
+                    if self.paper_out:
+                        self.log("Printer error: Out of paper during print.")
+                        return False
+
+                    if state == "PAUSED":
+                        try:
+                            ev, val = await asyncio.wait_for(self.ctrl_queue.get(), timeout=30.0)
+                        except asyncio.TimeoutError:
+                            self.log("FlowControl: Timeout waiting in PAUSED state.")
+                            return False
+
+                        if ev == "paper_out":
+                            self.log("Printer error: Out of paper during pause.")
+                            return False
+                        if ev == "done":
+                            self.log("FlowControl: Printer signaled completion during pause!")
+                            state = "DONE"
+                            continue
+                        if ev == "pause":
+                            continue
+                        if ev == "lost":
+                            pause_count += 1
+                            cooldown = min(5.0, 1.5 + pause_count * 0.5)
+                            await asyncio.sleep(cooldown)
+                            latest_lost = val
+                            while not self.ctrl_queue.empty():
+                                more_ev, more_val = self.ctrl_queue.get_nowait()
+                                if more_ev == "paper_out":
+                                    self.log("Printer error: Out of paper during pause.")
+                                    return False
+                                if more_ev == "done":
+                                    state = "DONE"
+                                    break
+                                if more_ev == "lost":
+                                    latest_lost = more_val
+                            if state == "DONE":
+                                continue
+                            cur_line = min(total_lines - 1, max(0, latest_lost - 1))
+                            wait_for_finish_cnt = 0
+                            state = "SENDING"
+                            self.log(f"FlowControl: Resuming from line {cur_line}/{total_lines} (pauses: {pause_count})")
+                        continue
+
+                    # Check flow control events from printer while SENDING
+                    latest_lost: Optional[int] = None
                     while not self.ctrl_queue.empty():
                         event_type, val = self.ctrl_queue.get_nowait()
+                        if event_type == "paper_out":
+                            self.log("Printer error: Out of paper during print.")
+                            return False
                         if event_type == "lost":
-                            # Retransmit from lost_line - 1
-                            new_cur = max(0, val - 1)
-                            self.log(f"FlowControl: Buffer full, rewinding from line {cur_line} back to {new_cur}")
-                            cur_line = new_cur
-                            wait_for_finish_cnt = 0
-                            await asyncio.sleep(0.2)
+                            latest_lost = val
                         elif event_type == "pause":
                             self.log("FlowControl: Printer paused, waiting for buffer cooldown...")
-                            await asyncio.sleep(0.8)
+                            state = "PAUSED"
+                            break
                         elif event_type == "done":
                             self.log("FlowControl: Printer signaled completion!")
-                            is_finished = True
+                            state = "DONE"
                             break
 
-                    if is_finished:
-                        break
+                    if state != "SENDING":
+                        continue
+
+                    if latest_lost is not None:
+                        new_cur = min(total_lines - 1, max(0, latest_lost - 1))
+                        self.log(f"FlowControl: Buffer full, rewinding from line {cur_line} back to {new_cur}")
+                        cur_line = new_cur
+                        wait_for_finish_cnt = 0
+                        await asyncio.sleep(0.2)
 
                     # Send next raster line
                     if cur_line < total_lines:
@@ -233,9 +333,8 @@ class PrinterDriver:
                         await client.write_gatt_char(WRITE_UUID, pkt, response=False)
                         cur_line += 1
 
-                        # Check scheduled pause point for cooling
                         pause_info = None
-                        if pause_chunks:
+                        if pause_chunks and cur_line not in triggered_pauses:
                             for p in pause_chunks:
                                 p_chunk = p["chunk"] if isinstance(p, dict) else p
                                 if cur_line == p_chunk:
@@ -243,6 +342,7 @@ class PrinterDriver:
                                     break
 
                         if pause_info is not None:
+                            triggered_pauses.add(cur_line)
                             self.log(f"Print Pacing: Cooling pause for {pause_duration}s at line {cur_line}...")
                             if on_pause:
                                 on_pause(pause_info, pause_duration)
@@ -251,26 +351,12 @@ class PrinterDriver:
                             if on_progress and cur_line % 5 == 0:
                                 on_progress(cur_line, total_lines)
                             await asyncio.sleep(0.025)
-
-                    # All lines dispatched, wait for printer to physically finish
-                    elif cur_line >= total_lines:
-                        if not self.ctrl_queue.empty():
-                            event_type, val = self.ctrl_queue.get_nowait()
-                            if event_type == "lost":
-                                cur_line = max(0, val - 1)
-                                wait_for_finish_cnt = 0
-                                continue
-                            elif event_type == "done":
-                                self.log("FlowControl: Printer signaled completion after dispatch!")
-                                is_finished = True
-                                break
-
+                    else:
                         wait_for_finish_cnt += 1
                         if wait_for_finish_cnt > int(max_wait_time * 5):
                             self.log("Timeout waiting for printer completion signal, concluding.")
                             break
                         await asyncio.sleep(0.2)
-
 
                 # Conclude session
                 await asyncio.sleep(0.3)
@@ -285,6 +371,11 @@ class PrinterDriver:
                 self.log(f"Print error: {e}")
                 return False
             finally:
+                if notify_started and client.is_connected:
+                    try:
+                        await client.stop_notify(NOTIFY_UUID)
+                    except Exception:
+                        pass
                 if client.is_connected:
                     try:
                         await client.disconnect()
