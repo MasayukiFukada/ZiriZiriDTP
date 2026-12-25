@@ -1,14 +1,20 @@
 import asyncio
 import json
 import logging
-from typing import Callable, List, Literal, Optional
+from typing import Annotated, Callable, List, Literal, Optional, Union
 from fastapi import FastAPI, HTTPException, UploadFile, File, Form
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from PIL import Image, UnidentifiedImageError
 from pydantic import BaseModel, Field
 
-from ziriziri.config import MAX_UPLOAD_BYTES, STATIC_DIR
+from ziriziri.config import (
+    CORS_ALLOW_ORIGINS,
+    CORS_ALLOW_ORIGIN_REGEX,
+    MAX_UPLOAD_BYTES,
+    STATIC_DIR,
+)
 from ziriziri.driver import PrinterDriver
 from ziriziri.renderer import (
     render_todo_receipt,
@@ -17,6 +23,7 @@ from ziriziri.renderer import (
     render_free_text,
     render_image_dither,
     render_test_chart,
+    render_document,
     append_cut_line,
     pil_to_chunks,
     image_to_base64_png,
@@ -25,6 +32,14 @@ from ziriziri.renderer import (
 logger = logging.getLogger(__name__)
 
 app = FastAPI(title="ZiriZiriDTP Web Server")
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=CORS_ALLOW_ORIGINS,
+    allow_origin_regex=CORS_ALLOW_ORIGIN_REGEX,
+    allow_credentials=False,
+    allow_methods=["GET", "POST", "OPTIONS"],
+    allow_headers=["*"],
+)
 
 
 @app.exception_handler(Exception)
@@ -121,6 +136,109 @@ class WifiRequest(BaseModel):
     feed: int = Field(default=40, ge=0, le=200)
 
 
+class DocumentHeader(BaseModel):
+    title: str
+    subtitle: Optional[str] = None
+    style: Literal["boxed", "banner", "simple"] = "boxed"
+
+
+class SectionBlock(BaseModel):
+    type: Literal["section"]
+    title: str
+    badge: Optional[str] = None
+    style: Literal["underline", "bar"] = "underline"
+
+
+class NumberRowBlock(BaseModel):
+    type: Literal["number_row"]
+    label: Optional[str] = None
+    numbers: List[Union[int, str]]
+    per_row: int = Field(default=4, ge=1, le=10)
+    zero_pad: int = Field(default=2, ge=0, le=6)
+    checkbox: bool = True
+    checked: bool = False
+    layout: Literal["auto", "inline", "stacked"] = "auto"
+    note: Optional[str] = None
+
+
+class ItemRowBlock(BaseModel):
+    type: Literal["item_row"]
+    label: Optional[str] = None
+    text: str
+    checkbox: bool = False
+    checked: bool = False
+    bold: bool = False
+    font_size: int = Field(default=16, ge=10, le=32)
+
+
+class KeyValueBlock(BaseModel):
+    type: Literal["key_value"]
+    key: str
+    value: str
+    bold: bool = False
+    font_size: int = Field(default=15, ge=10, le=28)
+
+
+class GridItem(BaseModel):
+    label: Optional[str] = None
+    checkbox: bool = False
+    checked: bool = False
+    rows: List[List[str]]
+    highlight_cells: List[List[int]] = Field(default_factory=list)
+
+
+class GridGroupBlock(BaseModel):
+    type: Literal["grid_group"]
+    grids: List[GridItem]
+    columns: Literal[1, 2] = 2
+
+
+class TextBlock(BaseModel):
+    type: Literal["text"]
+    text: str
+    align: Literal["left", "center", "right"] = "left"
+    bold: bool = False
+    font_size: int = Field(default=14, ge=10, le=36)
+
+
+class DividerBlock(BaseModel):
+    type: Literal["divider"]
+    style: Literal["solid", "dashed", "double", "cut"] = "dashed"
+
+
+class QrBlock(BaseModel):
+    type: Literal["qr"]
+    data: str
+    caption: Optional[str] = None
+    max_size: int = Field(default=180, ge=80, le=280)
+
+
+DocumentBlock = Annotated[
+    Union[
+        SectionBlock,
+        NumberRowBlock,
+        ItemRowBlock,
+        KeyValueBlock,
+        GridGroupBlock,
+        TextBlock,
+        DividerBlock,
+        QrBlock,
+    ],
+    Field(discriminator="type"),
+]
+
+
+class DocumentRequest(BaseModel):
+    header: Optional[DocumentHeader] = None
+    blocks: List[DocumentBlock] = Field(default_factory=list, max_length=200)
+    footer: Optional[str] = "ZiriZiriDTP * SWS-PT1"
+    show_datetime: bool = True
+    datetime_position: Literal["header", "footer"] = "footer"
+    show_cut_line: bool = True
+    density: int = Field(default=1, ge=0, le=7)
+    feed: int = Field(default=40, ge=0, le=200)
+
+
 # ─────────────────────────────────────────────────────────────
 # Rendering / Upload Helpers
 # ─────────────────────────────────────────────────────────────
@@ -153,8 +271,23 @@ async def _read_image_upload(file: UploadFile) -> bytes:
     return content
 
 
-async def _dispatch_print(chunks: list[bytes], density: int, feed: int) -> dict:
-    success = await driver.print_chunks(chunks, density=density, feed_after=feed)
+async def _dispatch_print(
+    chunks: list[bytes],
+    density: int,
+    feed: int,
+    pause_chunks: Optional[list] = None,
+    pause_duration: float = 2.5,
+) -> dict:
+    if pause_chunks:
+        success = await driver.print_chunks(
+            chunks,
+            density=density,
+            feed_after=feed,
+            pause_chunks=pause_chunks,
+            pause_duration=pause_duration,
+        )
+    else:
+        success = await driver.print_chunks(chunks, density=density, feed_after=feed)
     if not success:
         raise HTTPException(
             status_code=503,
@@ -184,11 +317,106 @@ async def root():
     )
 
 
+@app.get("/api/health")
+async def get_health(check_printer: bool = False):
+    """Fast server health check; optionally probes BLE printer status."""
+    capabilities = ["document", "text", "todo", "route", "wifi", "image", "test"]
+    busy = driver.lock.locked()
+
+    if not check_printer:
+        return {
+            "status": "ok",
+            "busy": busy,
+            "printable": not busy,
+            "printer": {
+                "name": driver.name,
+                "mac": driver.mac,
+                "checked": False,
+                "connected": None,
+                "last_battery": driver.battery,
+                "paper_out": driver.paper_out,
+                "overheat": driver.overheat,
+            },
+            "capabilities": capabilities,
+        }
+
+    st = await driver.get_status()
+    connected = bool(st.get("connected"))
+    paper_out = bool(st.get("paper_out"))
+    overheat = bool(st.get("overheat"))
+    printer_info = {
+        "name": st.get("name", driver.name),
+        "mac": st.get("mac", driver.mac),
+        "checked": True,
+        "connected": connected,
+        "last_battery": st.get("battery", driver.battery),
+        "paper_out": paper_out,
+        "overheat": overheat,
+    }
+    if "version" in st:
+        printer_info["version"] = st["version"]
+    if "error" in st:
+        printer_info["error"] = st["error"]
+
+    return {
+        "status": "ok",
+        "busy": driver.lock.locked(),
+        "printable": connected and not paper_out and not overheat,
+        "printer": printer_info,
+        "capabilities": capabilities,
+    }
+
+
 @app.get("/api/status")
 async def get_status():
     """Fetch real-time printer status (battery, connection)."""
     status = await driver.get_status()
     return status
+
+
+@app.post("/api/preview/document")
+async def preview_document(req: DocumentRequest):
+    """Generate preview image for generic structured receipt document."""
+    header = req.header.model_dump() if req.header else None
+    blocks = [blk.model_dump() for blk in req.blocks]
+    try:
+        payload = await asyncio.to_thread(
+            _render_preview_payload,
+            lambda: render_document(
+                header=header,
+                blocks=blocks,
+                footer_text=req.footer,
+                show_datetime=req.show_datetime,
+                datetime_position=req.datetime_position,
+                show_cut_line=req.show_cut_line,
+            ),
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    payload["estimated_mm"] = round(payload["height"] / 8.0, 1)
+    return payload
+
+
+@app.post("/api/print/document")
+async def print_document(req: DocumentRequest):
+    """Render and print generic structured receipt document."""
+    header = req.header.model_dump() if req.header else None
+    blocks = [blk.model_dump() for blk in req.blocks]
+    try:
+        chunks, pause_chunks = await asyncio.to_thread(
+            _render_print_chunks,
+            lambda: render_document(
+                header=header,
+                blocks=blocks,
+                footer_text=req.footer,
+                show_datetime=req.show_datetime,
+                datetime_position=req.datetime_position,
+                show_cut_line=req.show_cut_line,
+            ),
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    return await _dispatch_print(chunks, req.density, req.feed, pause_chunks=pause_chunks)
 
 
 @app.post("/api/preview/todo")

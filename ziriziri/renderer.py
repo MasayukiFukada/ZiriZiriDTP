@@ -1047,3 +1047,6 @@ def render_wifi_card(
 
     return img
 
+
+from ziriziri.document_renderer import render_document  # noqa: E402, F401
+

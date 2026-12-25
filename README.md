@@ -45,6 +45,9 @@
 
 > 📖 **プロトコルの詳細・シーケンス図・リバースエンジニアリング記録**:  
 > ESC/POSやCat-Printerとの違い、CRC16認証レスポンスの計算アルゴリズム、バッファ満杯時の巻き戻し再送ステートマシン図、全体データフロー図などは [docs/technical_notes.md](docs/technical_notes.md) に詳細を解説しています。ぜひご参照ください。
+>
+> 🔌 **外部アプリからの連携 API ガイド**:  
+> ローカルの別アプリ（ブラウザ直接 `fetch` / CORS 対応）から利用する2段階ヘルスチェック（`GET /api/health`）や汎用ドキュメント API（`POST /api/preview/document`・`POST /api/print/document`）、Beat46 向けサンプル JSON は [docs/external_api.md](docs/external_api.md) をご覧ください。
 
 ---
 
@@ -170,11 +173,13 @@ FastAPI による REST API を提供しており、ブラウザUI以外のスク
 ```text
 ZiriZiriDTP/
 ├── docs/                  # 技術仕様書 & リバースエンジニアリング記録
+│   ├── external_api.md    # 外部アプリ連携 API ガイド（CORS / health / document API）
 │   └── technical_notes.md # プロトコル詳細、認証ハンドシェイク、フロー制御図
 ├── ziriziri/              # バックエンドコアパッケージ
-│   ├── config.py          # 定数、フォントパス、MACアドレス、UUID等
+│   ├── config.py          # 定数、フォントパス、MACアドレス、UUID、CORS設定等
 │   ├── protocol.py        # Funny Print CRC16認証、パケット生成
 │   ├── driver.py          # BleakClient BLE通信、フロー制御ステートマシン
+│   ├── document_renderer.py # 汎用構造化ドキュメントレンダリング
 │   ├── renderer.py        # PIL画像レンダリング、ディザリング、キリトリ線
 │   └── server.py          # FastAPI エンドポイント & ルーティング
 ├── static/                # フロントエンド静的ファイル
